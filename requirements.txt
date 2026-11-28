@@ -1,0 +1,5 @@
+# Install torch and torchvision separately for the target GPU (see ENV_SETUP_GUIDE.md).
+numpy==1.19.5
+scipy==1.7.3
+Pillow==9.5.0
+typing-extensions==4.13.2

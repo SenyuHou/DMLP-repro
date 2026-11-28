@@ -1,6 +1,8 @@
 # DMLP
 Source code for our CVPR paper Learning from Noisy Labels with Decoupled Meta Label Purifier
 
+For the CIFAR-10 symmetric-20% reproduction, see the [Windows and Linux setup and run guide](ENV_SETUP_GUIDE.md) and [verified smoke-test results](EXPERIMENT_RESULTS.md).
+
 # Learning from Noisy Labels with Decoupled Meta Label Purifier (CVPR 2023) 
 
 This is the pytorch implementation of the [paper](https://openaccess.thecvf.com/content/CVPR2023/papers/Tu_Learning_From_Noisy_Labels_With_Decoupled_Meta_Label_Purifier_CVPR_2023_paper.pdf) (accepted by CVPR 2023).

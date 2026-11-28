@@ -1,0 +1,4 @@
+__pycache__/
+*.py[cod]
+/labels_cifar10/
+/runs/
