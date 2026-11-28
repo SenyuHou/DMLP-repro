@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from torch import nn
 from torchvision.datasets import CIFAR10
 from torchvision.models import resnet18
+from tqdm import tqdm
 
 from run_purifier import CLASSES, seed_everything, sha256, write_json
 
@@ -48,16 +49,20 @@ def train(args, images, targets, tag, mean, std):
     generator = torch.Generator().manual_seed(args.seed)
     for epoch in range(args.epochs):
         loss_sum = torch.zeros((), device=args.device)
-        for indices in torch.randperm(len(images), generator=generator).split(args.batch_size):
-            batch = images[indices].to(args.device, dtype=torch.float32) / 255
-            batch = (augment(batch) - mean) / std
-            labels = targets[indices].to(args.device)
-            optimizer.zero_grad()
-            logits = model(batch)
-            loss = -(labels * F.log_softmax(logits, dim=1)).sum(dim=1).mean()
-            loss.backward()
-            optimizer.step()
-            loss_sum += loss.detach() * len(batch)
+        batches = torch.randperm(len(images), generator=generator).split(args.batch_size)
+        description = f"ResNet-18 {tag} train {epoch + 1}/{args.epochs}"
+        with tqdm(batches, desc=description, unit="batch", leave=False,
+                  dynamic_ncols=True, disable=None) as progress:
+            for indices in progress:
+                batch = images[indices].to(args.device, dtype=torch.float32) / 255
+                batch = (augment(batch) - mean) / std
+                labels = targets[indices].to(args.device)
+                optimizer.zero_grad()
+                logits = model(batch)
+                loss = -(labels * F.log_softmax(logits, dim=1)).sum(dim=1).mean()
+                loss.backward()
+                optimizer.step()
+                loss_sum += loss.detach() * len(batch)
         schedule.step()
         entry = {"targets": tag, "epoch": epoch + 1, "loss": loss_sum.item() / len(images)}
         print(json.dumps(entry, allow_nan=False), flush=True)
@@ -127,10 +132,13 @@ def main():
         for tag, model in models.items():
             model = model.to(args.device).eval()
             predictions = []
-            for batch in test_images.split(args.batch_size):
-                batch = batch.to(args.device, dtype=torch.float32) / 255
-                logits = model((batch - mean) / std)
-                predictions.append(logits.argmax(dim=1).cpu())
+            batches = test_images.split(args.batch_size)
+            with tqdm(batches, desc=f"ResNet-18 {tag} test", unit="batch",
+                      dynamic_ncols=True, disable=None) as progress:
+                for batch in progress:
+                    batch = batch.to(args.device, dtype=torch.float32) / 255
+                    logits = model((batch - mean) / std)
+                    predictions.append(logits.argmax(dim=1).cpu())
             predictions = torch.cat(predictions)
             results[tag + "_test_accuracy_pct"] = 100 * (predictions == test_labels).float().mean().item()
             np.save(args.output / (tag + "_test_predictions.npy"), predictions.numpy())

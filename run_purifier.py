@@ -12,6 +12,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from torchvision.datasets import CIFAR10
+from tqdm import tqdm
 
 
 CLASSES = 10
@@ -193,49 +194,54 @@ def run(args):
         batches.append((rows, x, fit))
 
     exported = []
-    for epoch in range(args.epochs):
-        metrics = []
-        exchange = epoch != 0 and epoch % args.eac_period == 0 and epoch == args.epochs - 1
-        for rows, x, fit in batches:
-            before = [branch.labels[rows].detach().clone() for branch in branches]
-            ipc = [
-                branch.ipc(x, rows, fit, val, meta_labels, meta_one_hot, prior)
-                for branch in branches
-            ]
-            ipc_after = [branch.labels[rows].detach().clone() for branch in branches]
-            old_params = [branch.linear[0].weight.detach().clone() for branch in branches]
-            eac = [branch.eac(epoch, x, rows, args.eac_batch, prior) for branch in branches]
-            with torch.no_grad():
-                predictions = [branch.linear(x) for branch in branches]
-                if exchange:
-                    # Author terminal cross-branch exchange, the eta_E=1 case of Eq. 9.
-                    branches[0].labels[rows].copy_(predictions[1])
-                    branches[1].labels[rows].copy_(predictions[0])
-                    # Later IPC batches can still move these rows through dense Adam
-                    # momentum. Snapshot the exchanged distributions at this point.
-                    exported.append(
-                        (branches[0].labels[rows].cpu().double()
-                         + branches[1].labels[rows].cpu().double()) / 2
-                    )
-                metrics.append({
-                    "ipc_loss": ipc,
-                    "eac_loss": eac,
-                    "ipc_mean_abs_delta": [(new - old).abs().mean().item()
-                                           for old, new in zip(before, ipc_after)],
-                    "ipc_accuracy_pct": [accuracy(scores, truth[rows]) for scores in ipc_after],
-                    "eac_weight_mean_abs_delta": [
-                        (branch.linear[0].weight - old).abs().mean().item()
-                        for branch, old in zip(branches, old_params)
-                    ],
-                    "eac_accuracy_pct": accuracy((predictions[0] + predictions[1]) / 2, truth[rows]),
-                    "exchange_mean_abs_delta": [
-                        (branch.labels[rows] - old).abs().mean().item()
-                        for branch, old in zip(branches, ipc_after)
-                    ] if exchange else [],
-                })
-        # True labels above are used only for offline diagnostics.
-        print(json.dumps({"epoch": epoch + 1, "exchange": exchange, "batches": metrics},
-                         allow_nan=False), flush=True)
+    with tqdm(total=args.epochs * len(batches), desc="IPC/EAC", unit="batch",
+              dynamic_ncols=True, disable=None) as progress:
+        for epoch in range(args.epochs):
+            progress.set_postfix_str(f"epoch {epoch + 1}/{args.epochs}", refresh=False)
+            metrics = []
+            exchange = epoch != 0 and epoch % args.eac_period == 0 and epoch == args.epochs - 1
+            for rows, x, fit in batches:
+                before = [branch.labels[rows].detach().clone() for branch in branches]
+                ipc = [
+                    branch.ipc(x, rows, fit, val, meta_labels, meta_one_hot, prior)
+                    for branch in branches
+                ]
+                ipc_after = [branch.labels[rows].detach().clone() for branch in branches]
+                old_params = [branch.linear[0].weight.detach().clone() for branch in branches]
+                eac = [branch.eac(epoch, x, rows, args.eac_batch, prior) for branch in branches]
+                with torch.no_grad():
+                    predictions = [branch.linear(x) for branch in branches]
+                    if exchange:
+                        # Author terminal cross-branch exchange, the eta_E=1 case of Eq. 9.
+                        branches[0].labels[rows].copy_(predictions[1])
+                        branches[1].labels[rows].copy_(predictions[0])
+                        # Later IPC batches can still move these rows through dense Adam
+                        # momentum. Snapshot the exchanged distributions at this point.
+                        exported.append(
+                            (branches[0].labels[rows].cpu().double()
+                             + branches[1].labels[rows].cpu().double()) / 2
+                        )
+                    metrics.append({
+                        "ipc_loss": ipc,
+                        "eac_loss": eac,
+                        "ipc_mean_abs_delta": [(new - old).abs().mean().item()
+                                               for old, new in zip(before, ipc_after)],
+                        "ipc_accuracy_pct": [accuracy(scores, truth[rows]) for scores in ipc_after],
+                        "eac_weight_mean_abs_delta": [
+                            (branch.linear[0].weight - old).abs().mean().item()
+                            for branch, old in zip(branches, old_params)
+                        ],
+                        "eac_accuracy_pct": accuracy((predictions[0] + predictions[1]) / 2, truth[rows]),
+                        "exchange_mean_abs_delta": [
+                            (branch.labels[rows] - old).abs().mean().item()
+                            for branch, old in zip(branches, ipc_after)
+                        ] if exchange else [],
+                    })
+                progress.update()
+            # True labels above are used only for offline diagnostics.
+            with tqdm.external_write_mode(file=sys.stdout):
+                print(json.dumps({"epoch": epoch + 1, "exchange": exchange, "batches": metrics},
+                                 allow_nan=False), flush=True)
 
     with torch.no_grad():
         soft = torch.cat(exported, dim=0)

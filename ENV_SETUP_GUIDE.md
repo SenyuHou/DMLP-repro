@@ -40,7 +40,7 @@ Blackwell 且驱动支持 CUDA 12.8 的服务器可选择以下官方构建，�
 ~~~bash
 conda create -n dmlp-repro -c conda-forge --override-channels python=3.11 pip
 conda activate dmlp-repro
-python -m pip install numpy==1.26.4 scipy==1.11.4 Pillow==10.4.0
+python -m pip install numpy==1.26.4 scipy==1.11.4 Pillow==10.4.0 tqdm==4.62.3
 python -m pip install torch==2.7.1 torchvision==0.22.1 --index-url https://download.pytorch.org/whl/cu128
 python -m pip check
 python -c "import torch, torchvision; print(torch.__version__,torchvision.__version__,torch.version.cuda); assert torch.cuda.is_available(); print(torch.cuda.get_device_name(0)); print(torch.inverse(torch.eye(16,device='cuda')).sum().item())"
@@ -81,6 +81,10 @@ DMLP_SHA256
 
 ### 运行最小实验
 
+已有 Conda 环境在拉取新版代码后，先运行 `python -m pip install -r requirements.txt` 安装 tqdm。
+
+tqdm 在终端的 stderr 显示净化批次、下游训练和测试进度。原有逐轮 JSON 与最终指标继续写到 stdout。交互式终端使用 `| tee`（PowerShell 使用 `| Tee-Object`），即可一边看进度条一边保存 stdout 日志。如需将 stderr 一并写入日志，可改用 `2>&1 | tee`（PowerShell 使用 `2>&1 | Tee-Object`）。检测到 stderr 被重定向时，进度条会自动关闭，逐轮日志仍照常输出。
+
 Windows PowerShell 命令如下。每次运行用新输出目录。两个脚本各自保存实际参数和解释器命令至 `arguments.json`。
 
 ~~~powershell
@@ -90,9 +94,9 @@ $data = 'I:\桌面\Codex_Project\NoiseFM\DATASETS'
 $features = 'labels_cifar10/symmetric20'
 $run = 'runs/cifar10-sym20-smoke'
 New-Item -ItemType Directory -Force $run | Out-Null
-python -u run_purifier.py --features $features --data-root $data --output "$run/purifier" --seed 2023 --train-size 14000 --ipc-batch 7000 --eac-batch 500 --epochs 21 --eac-period 20 --device cuda 2>&1 | Tee-Object "$run/purifier.log"
+python -u run_purifier.py --features $features --data-root $data --output "$run/purifier" --seed 2023 --train-size 14000 --ipc-batch 7000 --eac-batch 500 --epochs 21 --eac-period 20 --device cuda | Tee-Object "$run/purifier.log"
 if ($LASTEXITCODE) { throw 'DMLP purifier failed' }
-python -u run_naive.py --labels "$run/purifier/purified_labels.npz" --data-root $data --output "$run/naive" --seed 2023 --epochs 8 --batch-size 128 --device cuda 2>&1 | Tee-Object "$run/naive.log"
+python -u run_naive.py --labels "$run/purifier/purified_labels.npz" --data-root $data --output "$run/naive" --seed 2023 --epochs 8 --batch-size 128 --device cuda | Tee-Object "$run/naive.log"
 if ($LASTEXITCODE) { throw 'Downstream training failed' }
 ~~~
 
@@ -105,8 +109,8 @@ data=/path/to/DATASETS
 features=labels_cifar10/symmetric20
 run=runs/cifar10-sym20-smoke
 mkdir -p "$run"
-python -u run_purifier.py --features "$features" --data-root "$data" --output "$run/purifier" --seed 2023 --train-size 14000 --ipc-batch 7000 --eac-batch 500 --epochs 21 --eac-period 20 --device cuda 2>&1 | tee "$run/purifier.log" || exit 1
-python -u run_naive.py --labels "$run/purifier/purified_labels.npz" --data-root "$data" --output "$run/naive" --seed 2023 --epochs 8 --batch-size 128 --device cuda 2>&1 | tee "$run/naive.log" || exit 1
+python -u run_purifier.py --features "$features" --data-root "$data" --output "$run/purifier" --seed 2023 --train-size 14000 --ipc-batch 7000 --eac-batch 500 --epochs 21 --eac-period 20 --device cuda | tee "$run/purifier.log" || exit 1
+python -u run_naive.py --labels "$run/purifier/purified_labels.npz" --data-root "$data" --output "$run/naive" --seed 2023 --epochs 8 --batch-size 128 --device cuda | tee "$run/naive.log" || exit 1
 ~~~
 
 ## 实现对照与产物
