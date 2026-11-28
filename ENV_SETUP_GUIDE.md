@@ -113,6 +113,10 @@ python -u run_purifier.py --features "$features" --data-root "$data" --output "$
 python -u run_naive.py --labels "$run/purifier/purified_labels.npz" --data-root "$data" --output "$run/naive" --seed 2023 --epochs 8 --batch-size 128 --device cuda | tee "$run/naive.log" || exit 1
 ~~~
 
+## cuSOLVER 句柄初始化失败
+
+如果 CUDA 矩阵乘法正常，但 IPC 求逆在 `cusolverDnCreate` 处失败，复现脚本默认会从当前批次开始在 CPU 计算 IPC 因子，再将结果传回训练设备。也可以在净化命令中添加 `--ipc-fit-device cpu`，直接在 CPU 预计算因子，同时保留 `--device cuda:0`。训练日志和 `metrics.json` 会记录因子计算实际使用的设备。
+
 ## 全量 CIFAR-10 单命令标签净化
 
 从已激活的 `dmlp-repro` 环境和仓库根目录运行。数据文件使用 `../DATASETS/cifar-10-batches-py/`，输出目录每次自动带上时间戳。

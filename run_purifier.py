@@ -35,6 +35,8 @@ def parse_args():
     parser.add_argument("--seed", type=int, default=2023)
     parser.add_argument("--train-size", type=int)
     parser.add_argument("--ipc-batch", type=int, default=7000)
+    parser.add_argument("--ipc-fit-device", choices=("auto", "cpu"), default="auto",
+                        help="device for the IPC factor; auto retries cuSOLVER handle failures on CPU")
     parser.add_argument("--eac-batch", type=int, default=500)
     parser.add_argument("--epochs", type=int, default=21)
     parser.add_argument("--eac-period", type=int, default=20)
@@ -183,6 +185,37 @@ def label_transitions(noisy, purified, truth):
     }
 
 
+def ipc_factor(features):
+    xt = features.transpose(0, 1)
+    return torch.inverse(xt @ features) @ xt
+
+
+def prepare_ipc_batches(train, batch_size, device, mode):
+    # The factors only depend on frozen features and are reused across epochs.
+    fit_device = torch.device("cpu") if mode == "cpu" else device
+    fit_devices = set()
+    batches = []
+    for start in range(0, len(train), batch_size):
+        rows = slice(start, start + batch_size)
+        host_features = train[rows]
+        batch_features = host_features.to(device)
+        features_for_fit = host_features if fit_device.type == "cpu" else batch_features
+        try:
+            fit = ipc_factor(features_for_fit)
+        except RuntimeError as exc:
+            if fit_device.type != "cuda" or "cusolverdncreate" not in str(exc).lower():
+                raise
+            print(f"IPC factor: cuSOLVER handle creation failed on {fit_device}; "
+                  "using CPU for this and subsequent batches.", flush=True)
+            fit_device = torch.device("cpu")
+            fit = ipc_factor(host_features)
+        if not torch.isfinite(fit).all():
+            raise ValueError(f"Nonfinite IPC least-squares factor in rows {rows}")
+        fit_devices.add(str(fit_device))
+        batches.append((rows, batch_features, fit.to(device)))
+    return batches, sorted(fit_devices)
+
+
 def run(args):
     seed_everything(args.seed)
     device = torch.device(args.device)
@@ -249,16 +282,8 @@ def run(args):
           f"selected_noise={100 - initial_accuracy:.4f}% device={device}", flush=True)
     print(f"meta_class_counts={meta_one_hot.sum(dim=0).tolist()}", flush=True)
 
-    # These factors depend only on frozen features and can be reused across branches and epochs.
-    batches = []
-    for start in range(0, len(train), args.ipc_batch):
-        rows = slice(start, start + args.ipc_batch)
-        x = train[rows].to(device)
-        xt = x.transpose(0, 1)
-        fit = torch.inverse(xt @ x) @ xt
-        if not torch.isfinite(fit).all():
-            raise ValueError(f"Nonfinite IPC least-squares factor in rows {rows}")
-        batches.append((rows, x, fit))
+    batches, fit_devices = prepare_ipc_batches(train, args.ipc_batch, device, args.ipc_fit_device)
+    print(f"ipc_fit_devices={','.join(fit_devices)} training_device={device}", flush=True)
 
     exported = []
     with tqdm(total=args.epochs * len(batches), desc="IPC/EAC", unit="batch",
@@ -371,6 +396,7 @@ def run(args):
             "label_transitions": transitions,
             "noise_source": noise_source,
             "input_pool_size": usable_rows,
+            "ipc_fit_devices": fit_devices,
             "excluded_padded_rows": len(features) - usable_rows,
             **test_metrics,
             "min_probability": soft.min().item(),
