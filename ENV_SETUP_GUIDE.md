@@ -113,6 +113,22 @@ python -u run_purifier.py --features "$features" --data-root "$data" --output "$
 python -u run_naive.py --labels "$run/purifier/purified_labels.npz" --data-root "$data" --output "$run/naive" --seed 2023 --epochs 8 --batch-size 128 --device cuda | tee "$run/naive.log" || exit 1
 ~~~
 
+## 全量 CIFAR-10 单命令标签净化
+
+从已激活的 `dmlp-repro` 环境和仓库根目录运行。数据文件使用 `../DATASETS/cifar-10-batches-py/`，输出目录每次自动带上时间戳。
+
+~~~bash
+python -u run_purifier.py --full-cifar10 --data-root ../DATASETS --device cuda:0 --output "runs/full50k-sym20-$(date +%Y%m%d-%H%M%S)"
+~~~
+
+默认用全部 50,000 张训练图像做 20 轮无标签 SimCLR 预训练，从 CIFAR 版 ResNet-18 提取 512 维特征。随后随机保留 1,000 张干净元验证图像，对剩余 49,000 张中的 9,800 张均匀改为其他类别，运行 21 轮 IPC/EAC。净化阶段使用现有 IPC/EAC 实现，末轮执行跨分支交换。此流程独立训练自监督编码器，可用来验证净化效果。测试集不用于特征提取、训练或评估。
+
+使用 `--ssl-epochs` 可调整自监督轮数，`--workers 0` 可在需要时关闭多进程加载。已有完整特征时，可在同一条命令后添加 `--features /path/to/feature_directory`，目录中应有按 CIFAR-10 官方训练顺序排列的 50,000 行有效 `trainfeatures.npy`。这会跳过自监督训练。
+
+- `metrics.json` 的 `label_transitions` 记录净化前后噪声数、噪声率、噪声率变化，以及错转对、对转错、错仍错、对仍对的样本数。`wrong_to_different_wrong` 是错仍错样本中被改成另一个错误类别的数量。所有统计都在同一批 49,000 张含噪训练图像上计算。
+- `purified_labels.npz` 保存索引、原始噪声标签、净化软标签、净化硬标签和仅用于离线核查的训练真值。
+- `arguments.json` 记录参数和实际命令，`eac_weights.pt` 保存 EAC 权重。由脚本生成的 `trainfeatures.npy` 与 `simclr_encoder.pt` 也保存在同一目录。
+
 ## 实现对照与产物
 
 公开仓库的 `DMLP.py` 从磁盘加载 CIFAR-10 特征，对两份同源特征执行 IPC 和 EAC。仓库指向 SimCLR（CIFAR）和 MoCo（Clothing1M）作为预训练来源，公开代码提供净化脚本和外部下游链接。论文从训练图像中随机抽出 1,000 张做干净元验证集。 [作者代码](https://github.com/yuanpengtu/DMLP) · [CVPR 2023 论文](https://openaccess.thecvf.com/content/CVPR2023/html/Tu_Learning_From_Noisy_Labels_With_Decoupled_Meta_Label_Purifier_CVPR_2023_paper.html)

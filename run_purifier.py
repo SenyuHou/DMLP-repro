@@ -18,23 +18,41 @@ from tqdm import tqdm
 CLASSES = 10
 META_SIZE = 1000
 FEATURED_TRAIN_ROWS = 49000
+CIFAR_TRAIN_ROWS = 50000
 
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--features", type=Path, required=True)
+    parser.add_argument("--full-cifar10", action="store_true",
+                        help="use all local CIFAR-10 training images and generate synthetic noise")
+    parser.add_argument("--features", type=Path,
+                        help="directory of the author arrays or an aligned full trainfeatures.npy")
+    parser.add_argument("--ssl-epochs", type=int, default=20)
+    parser.add_argument("--ssl-batch", type=int, default=128)
+    parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--data-root", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=2023)
-    parser.add_argument("--train-size", type=int, default=14000)
+    parser.add_argument("--train-size", type=int)
     parser.add_argument("--ipc-batch", type=int, default=7000)
     parser.add_argument("--eac-batch", type=int, default=500)
     parser.add_argument("--epochs", type=int, default=21)
     parser.add_argument("--eac-period", type=int, default=20)
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
-    if not 0 < args.train_size <= FEATURED_TRAIN_ROWS - META_SIZE:
-        parser.error("train size must be in [1, 48000] for the published feature files")
+    if args.full_cifar10:
+        if args.train_size not in (None, CIFAR_TRAIN_ROWS - META_SIZE):
+            parser.error("--full-cifar10 uses all 49,000 training rows after the meta split")
+        args.train_size = CIFAR_TRAIN_ROWS - META_SIZE
+        if args.ssl_epochs < 1 or not 2 <= args.ssl_batch <= CIFAR_TRAIN_ROWS or args.workers < 0:
+            parser.error("invalid SimCLR epochs, batch size or worker count")
+    else:
+        if args.features is None:
+            parser.error("--features is required without --full-cifar10")
+        if args.train_size is None:
+            args.train_size = 14000
+        if not 0 < args.train_size <= FEATURED_TRAIN_ROWS - META_SIZE:
+            parser.error("train size must be in [1, 48000] for the published feature files")
     if min(args.ipc_batch, args.eac_batch, args.eac_period, args.epochs) < 1:
         parser.error("batch sizes, period and epochs must be positive")
     if args.train_size % args.ipc_batch or args.ipc_batch % args.eac_batch:
@@ -133,6 +151,38 @@ def accuracy(prediction, target):
     return 100 * (prediction.argmax(dim=1) == target).float().mean().item()
 
 
+def symmetric_noise(clean, train_ids, seed):
+    """Flip exactly 20% of the noisy training subset, leaving meta labels clean."""
+    rng = np.random.default_rng(seed)
+    noisy = clean.copy()
+    flipped = rng.choice(train_ids, size=len(train_ids) // 5, replace=False)
+    noisy[flipped] = (clean[flipped] + rng.integers(1, CLASSES, size=len(flipped))) % CLASSES
+    return noisy
+
+
+def label_transitions(noisy, purified, truth):
+    before_wrong = noisy != truth
+    after_wrong = purified != truth
+    wrong_before = int(before_wrong.sum())
+    wrong_after = int(after_wrong.sum())
+    corrected = int((before_wrong & ~after_wrong).sum())
+    corrupted = int((~before_wrong & after_wrong).sum())
+    return {
+        "samples": len(truth),
+        "wrong_before": wrong_before,
+        "wrong_after": wrong_after,
+        "noise_before_pct": 100 * wrong_before / len(truth),
+        "noise_after_pct": 100 * wrong_after / len(truth),
+        "noise_reduction_pp": 100 * (wrong_before - wrong_after) / len(truth),
+        "net_corrected": corrected - corrupted,
+        "wrong_to_correct": corrected,
+        "correct_to_wrong": corrupted,
+        "wrong_to_wrong": wrong_before - corrected,
+        "correct_to_correct": len(truth) - wrong_before - corrupted,
+        "wrong_to_different_wrong": int((before_wrong & after_wrong & (noisy != purified)).sum()),
+    }
+
+
 def run(args):
     seed_everything(args.seed)
     device = torch.device(args.device)
@@ -144,24 +194,40 @@ def run(args):
         "cuda": torch.version.cuda,
     })
     names = ("trainfeatures", "correctlabels", "trainlabels", "testfeatures", "testlabels")
-    features = load_array(args.features, names[0], 50000, features=True)
-    clean = load_array(args.features, names[1], 50000)
-    source_noise = load_array(args.features, names[2], 50000)
-    local = CIFAR10(args.data_root, train=True, download=False)
-    if not np.array_equal(clean[:FEATURED_TRAIN_ROWS], local.targets[:FEATURED_TRAIN_ROWS]):
-        raise ValueError("Author clean-label sequence differs from local CIFAR-10 train order")
-    if (np.any(clean[FEATURED_TRAIN_ROWS:]) or np.any(source_noise[FEATURED_TRAIN_ROWS:])
-            or np.any(features[FEATURED_TRAIN_ROWS:])):
-        raise ValueError("Expected a zero-padded 1,000-row tail in the published training arrays")
-    del local
-
-    order = torch.randperm(
-        FEATURED_TRAIN_ROWS, generator=torch.Generator().manual_seed(args.seed)
-    ).numpy()
+    usable_rows = CIFAR_TRAIN_ROWS if args.full_cifar10 else FEATURED_TRAIN_ROWS
+    order = torch.randperm(usable_rows, generator=torch.Generator().manual_seed(args.seed)).numpy()
     meta_ids = order[-META_SIZE:]
     train_ids = order[:args.train_size]
     if np.intersect1d(meta_ids, train_ids).size:
         raise ValueError("Training and meta indices overlap")
+
+    local = CIFAR10(args.data_root, train=True, download=False)
+    if args.full_cifar10:
+        clean = np.asarray(local.targets, dtype=np.int64)
+        if args.features is None:
+            from cifar_simclr import extract_features
+
+            feature_root = args.output
+            extract_features(local.data, args, feature_root / "trainfeatures.npy")
+            seed_everything(args.seed)
+        else:
+            feature_root = args.features
+        features = load_array(feature_root, names[0], CIFAR_TRAIN_ROWS, features=True)
+        if np.any(~np.any(features, axis=1)):
+            raise ValueError("Full CIFAR-10 features must have no all-zero rows")
+        source_noise = symmetric_noise(clean, train_ids, args.seed)
+        input_paths = [feature_root / "trainfeatures.npy"]
+    else:
+        features = load_array(args.features, names[0], CIFAR_TRAIN_ROWS, features=True)
+        clean = load_array(args.features, names[1], CIFAR_TRAIN_ROWS)
+        source_noise = load_array(args.features, names[2], CIFAR_TRAIN_ROWS)
+        if not np.array_equal(clean[:usable_rows], local.targets[:usable_rows]):
+            raise ValueError("Author clean-label sequence differs from local CIFAR-10 train order")
+        if (np.any(clean[usable_rows:]) or np.any(source_noise[usable_rows:])
+                or np.any(features[usable_rows:])):
+            raise ValueError("Expected a zero-padded 1,000-row tail in the published training arrays")
+        input_paths = [args.features / (name + ".npy") for name in names]
+    del local
     train = feature_tensor(features, train_ids)
     val = feature_tensor(features, meta_ids).to(device)
     if args.ipc_batch < train.shape[1]:
@@ -174,11 +240,12 @@ def run(args):
     branches = [Branch(train.shape[1], noisy, device) for _ in range(2)]
     initial_accuracy = accuracy(F.one_hot(noisy, CLASSES), truth)
     source_noise_pct = 100 * np.mean(
-        source_noise[:FEATURED_TRAIN_ROWS] != clean[:FEATURED_TRAIN_ROWS]
+        source_noise[:usable_rows] != clean[:usable_rows]
     )
+    noise_source = "synthetic" if args.full_cifar10 else "official"
     print(f"features={features.shape} train={len(train_ids)} meta={len(meta_ids)} "
-          f"usable_rows={FEATURED_TRAIN_ROWS} padded_rows={len(features) - FEATURED_TRAIN_ROWS} "
-          f"official_noise={source_noise_pct:.4f}% "
+          f"usable_rows={usable_rows} padded_rows={len(features) - usable_rows} "
+          f"{noise_source}_pool_noise={source_noise_pct:.4f}% "
           f"selected_noise={100 - initial_accuracy:.4f}% device={device}", flush=True)
     print(f"meta_class_counts={meta_one_hot.sum(dim=0).tolist()}", flush=True)
 
@@ -263,26 +330,34 @@ def run(args):
             for key in ("ipc_mean_abs_delta", "eac_weight_mean_abs_delta", "exchange_mean_abs_delta")
         ):
             raise ValueError("Expected IPC, EAC classifier and terminal exchange changes")
+        truth = truth.cpu()
+        noisy = noisy.cpu()
+        purified = soft.argmax(dim=1)
+        transitions = label_transitions(noisy, purified, truth)
         np.savez_compressed(
             args.output / "purified_labels.npz", soft_labels=soft.numpy(),
-            train_indices=train_ids, meta_indices=meta_ids, noisy_labels=noisy.cpu().numpy(),
+            train_indices=train_ids, meta_indices=meta_ids, noisy_labels=noisy.numpy(),
+            purified_labels=purified.numpy(), clean_labels=truth.numpy(),
         )
         torch.save({
             "eac": [branch.linear.cpu().state_dict() for branch in branches],
             "feature_dim": train.shape[1],
         }, args.output / "eac_weights.pt")
 
-        # Load the test split only after freezing and saving the final model.
-        test_features = feature_tensor(load_array(args.features, names[3], 10000, features=True))
-        test_labels = load_array(args.features, names[4], 10000)
-        test = CIFAR10(args.data_root, train=False, download=False)
-        if not np.array_equal(test_labels, test.targets):
-            raise ValueError("Author test-label sequence differs from local CIFAR-10 test order")
-        if test_features.shape[1] != train.shape[1]:
-            raise ValueError("Train and test feature dimensions differ")
-        test_scores = sum(branch.linear.eval()(test_features) for branch in branches) / 2
-        changed = noisy.cpu() != truth.cpu()
-        held_out = torch.from_numpy(test_labels.astype(np.int64))
+        changed = noisy != truth
+        test_metrics = {}
+        if not args.full_cifar10:
+            # Load the test split only after freezing and saving the final model.
+            test_features = feature_tensor(load_array(args.features, names[3], 10000, features=True))
+            test_labels = load_array(args.features, names[4], 10000)
+            test = CIFAR10(args.data_root, train=False, download=False)
+            if not np.array_equal(test_labels, test.targets):
+                raise ValueError("Author test-label sequence differs from local CIFAR-10 test order")
+            if test_features.shape[1] != train.shape[1]:
+                raise ValueError("Train and test feature dimensions differ")
+            test_scores = sum(branch.linear.eval()(test_features) for branch in branches) / 2
+            held_out = torch.from_numpy(test_labels.astype(np.int64))
+            test_metrics["eac_final_test_accuracy_pct"] = accuracy(test_scores, held_out)
         summary = {
             "train_shape": list(soft.shape),
             "meta_size": len(meta_ids),
@@ -293,18 +368,22 @@ def run(args):
             "purified_label_accuracy_pct": accuracy(soft, truth.cpu()),
             "purified_accuracy_on_corrupted_pct": accuracy(soft[changed], truth.cpu()[changed]),
             "purified_accuracy_on_initially_clean_pct": accuracy(soft[~changed], truth.cpu()[~changed]),
-            "official_noise_pct": float(source_noise_pct),
-            "excluded_padded_rows": len(features) - FEATURED_TRAIN_ROWS,
-            "eac_final_test_accuracy_pct": accuracy(test_scores, held_out),
+            "label_transitions": transitions,
+            "noise_source": noise_source,
+            "input_pool_size": usable_rows,
+            "excluded_padded_rows": len(features) - usable_rows,
+            **test_metrics,
             "min_probability": soft.min().item(),
             "max_probability": soft.max().item(),
             "max_row_sum_error": row_sum_error,
             "raw_max_row_sum_error": raw_sum_error,
             "exchange_epoch": args.epochs,
             "input_sha256": {
-                name + ".npy": sha256(args.features / (name + ".npy")) for name in names
+                path.name: sha256(path) for path in input_paths
             },
         }
+    if not args.full_cifar10:
+        summary["official_noise_pct"] = float(source_noise_pct)
     write_json(args.output / "metrics.json", summary)
     print(json.dumps(summary, allow_nan=False), flush=True)
 
