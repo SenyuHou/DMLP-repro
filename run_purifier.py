@@ -256,9 +256,10 @@ def run(args):
         source_noise = load_array(args.features, names[2], CIFAR_TRAIN_ROWS)
         if not np.array_equal(clean[:usable_rows], local.targets[:usable_rows]):
             raise ValueError("Author clean-label sequence differs from local CIFAR-10 train order")
-        if (np.any(clean[usable_rows:]) or np.any(source_noise[usable_rows:])
-                or np.any(features[usable_rows:])):
-            raise ValueError("Expected a zero-padded 1,000-row tail in the published training arrays")
+        # Published symmetric80 includes noisy labels for the padded feature rows.
+        # Those rows are outside the index pool and are never used.
+        if np.any(clean[usable_rows:]) or np.any(features[usable_rows:]):
+            raise ValueError("Expected zero padding in the last 1,000 feature and clean-label rows")
         input_paths = [args.features / (name + ".npy") for name in names]
     del local
     train = feature_tensor(features, train_ids)
