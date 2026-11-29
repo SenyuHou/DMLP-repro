@@ -7,7 +7,7 @@
 | 项目 | 核对结果与默认设置 |
 | --- | --- |
 | 权重来源 | DMLP 论文、仓库及发布目录中未找到可核实的 CIFAR-100 SimCLR checkpoint。SimCLR 官方公开 checkpoint 列表对应 ImageNet。脚本优先检查本地 `checkpoints/simclr_cifar100/official.pt` 或 `--pretrained-checkpoint` 指定的文件，校验数据集、骨干、图像范围及划分配置。适配外部权重时需使用本项目的可信 checkpoint 格式。 |
-| 自监督范围 | 论文未明确干净元验证图像是否参与自监督预训练。默认 `--pretrain-scope all-train` 使用 50,000 张训练图像的像素。设为 `non-meta` 时排除 1,000 张元验证图像。训练流程只用两份图像增强视图，测试集仅在后续提取与评价中读取。 |
+| 自监督范围 | 论文未明确干净元验证图像是否参与自监督预训练。默认 `--pretrain-scope all-train` 使用 50,000 张训练图像的像素。设为 `non-meta` 时排除 1,000 张元验证图像。训练流程只用两份图像增强视图，测试集用于冻结特征监测、后续特征提取及离线评价。 |
 | SimCLR 参数 | ResNet-50、SGD momentum、cosine、batch 256、温度 0.5、1,000 轮是当前配置。1,000 轮参考 Google 的 CIFAR-10 示例，DMLP 未公布可核实的 CIFAR-100 预训练轮数。支持 ResNet-18 和 YAML/CLI 参数覆盖。 |
 | 特征与划分 | 从骨干的全局池化输出提取 50,000/10,000 张训练/测试图像的语义特征，对每行做 L2 归一化。ResNet-50 为 2,048 维，ResNet-18 为 512 维。按官方数据行序持久化特征。`split_seed=0` 从训练图像中固定随机选 1,000 张做元验证，训练集剩余 49,000 张。 |
 | IPC | 论文式 (4)–(7) 用标签 logit 的 softmax 建立 Ridge 闭式解，再用验证集平方 L2 误差和预测概率熵反传。这里用等价线性方程求解，采用补充材料的 Adam，学习率 0.01，\(\alpha=1\)。论文未明确 Ridge \(\lambda\) 和熵系数，分别设为 0.001 和 1。公开 CIFAR-10 脚本使用未正则化的显式求逆及不同损失项。 |
@@ -32,6 +32,12 @@ python -u scripts/run_cifar100_experiment.py --noise 20 50 80 90 --device cuda:0
 ~~~
 
 准备入口可用 --simclr-config 指定预训练 YAML。实验入口支持 --config 自定义校正 YAML 和 --epochs 覆盖轮数。两条命令默认使用 features/cifar100/，也可在两个入口传入同一个 --features 路径。换用不同特征时，实验入口可用 --noise-root 指定与新缓存对应的噪声目录。五个底层脚本仍可独立运行并通过 --help 查阅参数。
+
+## SimCLR 每轮准确率与 checkpoint
+
+每轮用冻结的骨干做加权 kNN。参考集是固定抽取的 10,000 张非元验证训练图像，默认 k=20。在干净元验证集和完整测试集上分别记录 `knn_meta_accuracy_pct` 和 `knn_test_accuracy_pct`。类别标签只进入冻结特征的 kNN 评价，不进入对比损失和反向传播。若要在训练结束前保持测试集盲测，给准备命令加 `--no-test-monitor`。
+
+每轮的指标追加到 `training_metrics.jsonl`，可在运行时用 `tail -f` 查看。checkpoint 按预设频率保存，训练结束后保留最后一轮的 `final.pt`，供下一阶段提取特征。准确率记录不影响保存时机或默认特征来源。 [SimCLR 官方 checkpoint 逻辑](https://github.com/google-research/simclr/blob/master/run.py#L374-L415)
 
 ## 文件和监督隔离
 

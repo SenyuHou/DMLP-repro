@@ -16,6 +16,8 @@ def main():
                         default=PROJECT / "checkpoints/simclr_cifar100/run0")
     parser.add_argument("--simclr-config", type=Path, default=PROJECT / "configs/simclr_cifar100.yaml")
     parser.add_argument("--test-limit", type=int, default=10000, help="limit only for a smoke cache")
+    parser.add_argument("--no-test-monitor", action="store_true",
+                        help="record meta-validation kNN only during any new pretraining")
     args = parser.parse_args()
 
     if args.features.exists():
@@ -37,9 +39,10 @@ def main():
         official = PROJECT / "checkpoints/simclr_cifar100/official.pt"
         final = args.checkpoint_dir / "final.pt"
         if official.is_file() or not final.is_file():
+            monitor_options = ["--no-test-monitor"] if args.no_test_monitor else []
             run_script("train_simclr_cifar100.py", "--config", args.simclr_config,
                        "--data-root", args.data_root, "--output", args.checkpoint_dir,
-                       "--device", args.device)
+                       "--device", args.device, *monitor_options)
         weights = official if official.is_file() else final
     if not weights.is_file():
         parser.error(f"Checkpoint not found: {weights}")

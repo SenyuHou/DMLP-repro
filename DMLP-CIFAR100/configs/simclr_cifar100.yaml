@@ -11,4 +11,7 @@ split_seed: 0
 meta_size: 1000
 pretrain_scope: all-train
 checkpoint_every: 25
+monitor_reference_size: 10000
+monitor_k: 20
+monitor_temperature: 0.07
 device: cuda:0

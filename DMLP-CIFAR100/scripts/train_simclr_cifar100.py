@@ -1,5 +1,6 @@
 """Train or reuse a local CIFAR-100 SimCLR checkpoint."""
 
+import json
 from pathlib import Path
 
 import torch
@@ -10,6 +11,7 @@ from tqdm import tqdm
 
 from _common import PROJECT, config_record, configured_parser, fixed_split, set_seed, write_json
 from _simclr import Views, contrastive_loss, encoder_for, load_checkpoint
+from _simclr_monitor import KNNMonitor
 
 
 def main():
@@ -22,12 +24,21 @@ def main():
     parser.add_argument("--image-limit", type=int,
                         help="limit pretraining images for a local smoke test")
     parser.add_argument("--max-steps", type=int, help="stop after this many optimizer steps")
+    parser.add_argument("--no-test-monitor", action="store_true",
+                        help="record meta-validation kNN only")
+    parser.add_argument("--monitor-test-limit", type=int, help="limit test probe for a small debug run")
     args = parser.parse_args()
+    if args.monitor_test_limit is None:
+        small_run = args.train_limit < 50000 or args.image_limit is not None or args.max_steps is not None
+        args.monitor_test_limit = min(128, args.train_limit) if small_run else 10000
     if (args.backbone not in ("resnet18", "resnet50")
             or args.pretrain_scope not in ("all-train", "non-meta")
             or min(args.epochs, args.checkpoint_every, args.projection_dim) < 1
             or args.batch_size < 2 or args.workers < 0 or args.temperature <= 0
             or args.lr <= 0 or args.weight_decay < 0
+            or min(args.monitor_reference_size, args.monitor_k) < 1
+            or not 0 < args.monitor_temperature
+            or not 1 <= args.monitor_test_limit <= 10000
             or not 0 < args.meta_size < args.train_limit <= 50000
             or (args.max_steps is not None and args.max_steps < 1)
             or (args.image_limit is not None and args.image_limit < 2)):
@@ -72,6 +83,8 @@ def main():
     args.output.mkdir(parents=True, exist_ok=False)
     config = config_record(args)
     write_json(args.output / "arguments.json", config)
+    test = None if args.no_test_monitor else CIFAR100(args.data_root, train=False, download=False)
+    monitor = KNNMonitor(dataset, test, train, meta, args, device)
     steps = 0
     history = []
     for epoch in range(1, args.epochs + 1):
@@ -97,9 +110,6 @@ def main():
                 if args.max_steps is not None and steps >= args.max_steps:
                     break
         schedule.step()
-        entry = {"epoch": epoch, "steps": steps, "loss": total_loss / epoch_steps}
-        history.append(entry)
-        print(entry, flush=True)
         done = epoch == args.epochs or (args.max_steps is not None and steps >= args.max_steps)
         if done or epoch % args.checkpoint_every == 0:
             checkpoint = {
@@ -113,7 +123,14 @@ def main():
             torch.save(checkpoint, args.output / f"epoch_{epoch:04d}.pt")
             if done:
                 torch.save(checkpoint, args.output / "final.pt")
-                break
+        entry = {"epoch": epoch, "steps": steps, "loss": total_loss / epoch_steps,
+                 **monitor.evaluate(encoder)}
+        history.append(entry)
+        with (args.output / "training_metrics.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(entry, allow_nan=False) + "\n")
+        print(json.dumps(entry, allow_nan=False), flush=True)
+        if done:
+            break
     write_json(args.output / "training_metrics.json", history)
 
 
