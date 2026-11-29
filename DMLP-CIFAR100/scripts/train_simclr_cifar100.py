@@ -1,0 +1,121 @@
+"""Train or reuse a local CIFAR-100 SimCLR checkpoint."""
+
+from pathlib import Path
+
+import torch
+from torch import nn
+from torch.utils.data import DataLoader
+from torchvision.datasets import CIFAR100
+from tqdm import tqdm
+
+from _common import PROJECT, config_record, configured_parser, fixed_split, set_seed, write_json
+from _simclr import Views, contrastive_loss, encoder_for, load_checkpoint
+
+
+def main():
+    parser = configured_parser(__doc__, "simclr_cifar100.yaml")
+    parser.add_argument("--data-root", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--pretrained-checkpoint", type=Path,
+                        help="trusted, protocol-matched local checkpoint in project format")
+    parser.add_argument("--train-limit", type=int, default=50000)
+    parser.add_argument("--image-limit", type=int,
+                        help="limit pretraining images for a local smoke test")
+    parser.add_argument("--max-steps", type=int, help="stop after this many optimizer steps")
+    args = parser.parse_args()
+    if (args.backbone not in ("resnet18", "resnet50")
+            or args.pretrain_scope not in ("all-train", "non-meta")
+            or min(args.epochs, args.checkpoint_every, args.projection_dim) < 1
+            or args.batch_size < 2 or args.workers < 0 or args.temperature <= 0
+            or args.lr <= 0 or args.weight_decay < 0
+            or not 0 < args.meta_size < args.train_limit <= 50000
+            or (args.max_steps is not None and args.max_steps < 1)
+            or (args.image_limit is not None and args.image_limit < 2)):
+        parser.error("Invalid SimCLR configuration")
+    candidate = args.pretrained_checkpoint or PROJECT / "checkpoints/simclr_cifar100/official.pt"
+    if args.pretrained_checkpoint is not None or candidate.is_file():
+        checkpoint = load_checkpoint(candidate)
+        expected = config_record(args)
+        fields = ("backbone", "pretrain_scope", "train_limit", "meta_size", "split_seed")
+        if (checkpoint["steps"] < 1 or checkpoint["config"].get("image_limit") is not None
+                or checkpoint["config"].get("max_steps") is not None
+                or any(checkpoint["config"].get(field) != expected[field] for field in fields)):
+            raise ValueError("Local checkpoint does not match requested CIFAR-100 pretraining protocol")
+        print(f"Using protocol-matched local checkpoint: {candidate.resolve()}", flush=True)
+        return
+
+    set_seed(args.seed)
+    device = torch.device(args.device)
+    dataset = CIFAR100(args.data_root, train=True, download=False)
+    images = dataset.data[:args.train_limit]
+    train, meta = fixed_split(len(images), args.meta_size, args.split_seed)
+    indices = (range(len(images)) if args.pretrain_scope == "all-train" else train)
+    if args.image_limit is not None:
+        indices = indices[:args.image_limit]
+    if len(indices) < 2:
+        parser.error("SimCLR requires at least two pretraining images")
+    loader = DataLoader(
+        Views(images, indices), batch_size=args.batch_size, shuffle=True,
+        num_workers=args.workers, pin_memory=device.type == "cuda",
+        drop_last=len(indices) % args.batch_size == 1,
+        persistent_workers=args.workers > 0,
+    )
+    encoder, dim = encoder_for(args.backbone)
+    encoder.to(device)
+    head = nn.Sequential(nn.Linear(dim, dim), nn.ReLU(),
+                         nn.Linear(dim, args.projection_dim)).to(device)
+    optimizer = torch.optim.SGD(list(encoder.parameters()) + list(head.parameters()),
+                                lr=args.lr, momentum=0.9, weight_decay=args.weight_decay)
+    schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.epochs)
+    amp = device.type == "cuda"
+    scaler = torch.cuda.amp.GradScaler(enabled=amp)
+    args.output.mkdir(parents=True, exist_ok=False)
+    config = config_record(args)
+    write_json(args.output / "arguments.json", config)
+    steps = 0
+    history = []
+    for epoch in range(1, args.epochs + 1):
+        total_loss = 0.0
+        epoch_steps = 0
+        with tqdm(loader, desc=f"SimCLR {epoch}/{args.epochs}", unit="batch",
+                  leave=False, disable=None) as progress:
+            for first, second in progress:
+                images_pair = torch.cat((first, second)).to(device)
+                optimizer.zero_grad()
+                with torch.cuda.amp.autocast(enabled=amp):
+                    outputs = head(encoder(images_pair))
+                loss = contrastive_loss(outputs, args.temperature)
+                value = loss.item()
+                if not torch.isfinite(loss).item():
+                    raise ValueError("Nonfinite SimCLR loss")
+                scaler.scale(loss).backward()
+                scaler.step(optimizer)
+                scaler.update()
+                total_loss += value
+                epoch_steps += 1
+                steps += 1
+                if args.max_steps is not None and steps >= args.max_steps:
+                    break
+        schedule.step()
+        entry = {"epoch": epoch, "steps": steps, "loss": total_loss / epoch_steps}
+        history.append(entry)
+        print(entry, flush=True)
+        done = epoch == args.epochs or (args.max_steps is not None and steps >= args.max_steps)
+        if done or epoch % args.checkpoint_every == 0:
+            checkpoint = {
+                "format_version": 1, "dataset": "cifar100", "config": config,
+                "backbone": encoder.state_dict(), "projection_head": head.state_dict(),
+                "optimizer": optimizer.state_dict(), "scheduler": schedule.state_dict(),
+                "scaler": scaler.state_dict(), "epoch": epoch, "steps": steps,
+                "pretrain_image_count": len(indices), "train_indices": train.tolist(),
+                "meta_indices": meta.tolist(),
+            }
+            torch.save(checkpoint, args.output / f"epoch_{epoch:04d}.pt")
+            if done:
+                torch.save(checkpoint, args.output / "final.pt")
+                break
+    write_json(args.output / "training_metrics.json", history)
+
+
+if __name__ == "__main__":
+    main()

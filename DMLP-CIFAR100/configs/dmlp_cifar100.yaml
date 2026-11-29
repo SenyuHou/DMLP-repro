@@ -1,0 +1,16 @@
+classes: 100
+epochs: 100
+ipc_batch_size: 7000
+eac_batch_size: 500
+ipc_lr: 0.01
+eac_lr: 0.005
+ridge_lambda: 0.001
+alpha: 1.0
+ipc_entropy_weight: 1.0
+eac_entropy_weight: 1.0
+eac_period: 20
+eac_period_unit: batch
+eta_e: 1.0
+seed: 0
+device: cuda:0
+fit_device: cpu
