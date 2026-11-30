@@ -6,6 +6,14 @@ import torch
 from _simclr import infer_features
 
 
+def weighted_knn_predict(queries, reference, labels, k, temperature, classes):
+    scores, neighbors = (queries @ reference.T).topk(k, dim=1)
+    weights = ((scores - scores[:, :1]) / temperature).exp()
+    votes = queries.new_zeros((len(queries), classes))
+    votes.scatter_add_(1, labels[neighbors], weights)
+    return votes.argmax(dim=1)
+
+
 class KNNMonitor:
     def __init__(self, training, test, train_ids, meta_ids, args, device):
         reference_ids = train_ids[:args.monitor_reference_size]
@@ -28,12 +36,10 @@ class KNNMonitor:
         correct = 0
         for start in range(0, len(features), self.batch_size):
             queries = torch.from_numpy(features[start:start + self.batch_size]).to(self.device)
-            scores, neighbors = (queries @ reference.T).topk(self.k, dim=1)
-            weights = ((scores - scores[:, :1]) / self.temperature).exp()
-            votes = torch.zeros(len(queries), self.classes, device=self.device)
-            votes.scatter_add_(1, self.reference_labels[neighbors], weights)
+            predicted = weighted_knn_predict(queries, reference, self.reference_labels,
+                                             self.k, self.temperature, self.classes)
             expected = torch.as_tensor(labels[start:start + len(queries)], device=self.device)
-            correct += int((votes.argmax(dim=1) == expected).sum().item())
+            correct += int((predicted == expected).sum().item())
         return 100.0 * correct / len(features)
 
     @torch.no_grad()

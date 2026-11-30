@@ -39,6 +39,18 @@ python -u scripts/run_cifar100_experiment.py --noise 20 50 80 90 --device cuda:0
 
 每轮的指标追加到 `training_metrics.jsonl`，可在运行时用 `tail -f` 查看。checkpoint 按预设频率保存，训练结束后保留最后一轮的 `final.pt`，供下一阶段提取特征。准确率记录不影响保存时机或默认特征来源。 [SimCLR 官方 checkpoint 逻辑](https://github.com/google-research/simclr/blob/master/run.py#L374-L415)
 
+## 检查冻结特征质量
+
+在仓库根目录运行以下命令。诊断只读取既有缓存和本地 checkpoint，可在 IPC/EAC 校正前独立运行。
+
+~~~bash
+python -u DMLP-CIFAR100/scripts/check_cifar100_features.py --device cuda:0 --output "DMLP-CIFAR100/results/cifar100-feature-check-$(date +%Y%m%d-%H%M%S)"
+~~~
+
+脚本根据缓存清单核验训练和测试特征、标签、划分的 SHA-256，读取原 checkpoint 配置，并在其目录查找 `training_metrics.jsonl` 或 `training_metrics.json`。文件已移动时可指定 `--checkpoint` 和 `--training-log`。若缓存可用而来源文件缺失，报告会标明来源缺失并继续诊断。
+
+`feature_diagnostics.json` 记录特征维度、逐样本 L2 范数分位数、整体均值和方差、接近常量的维度数，以及加权 cosine kNN 和单层线性探针的元验证和测试 Top-1 准确率。完整逐行范数和逐维统计在 `feature_statistics.npz`。两个探针仅使用非元验证训练索引的原始标签作为参考或拟合数据。这项诊断独立于 DMLP 噪声校正。线性探针采用预先固定的轮数，两个评估集都不参与权重拟合或模型选择。可用 `--linear-epochs` 调整轮数，或用 `--knn-reference-size` 限制 kNN 参考集规模。
+
 ## 文件和监督隔离
 
 | 阶段 | 输出 |
