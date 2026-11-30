@@ -1,0 +1,15 @@
+classes: 100
+feature_dim: 2048
+train_size: 49000
+meta_size: 1000
+test_size: 10000
+ipc_batch: 6000
+eac_batch: 500
+eac_period: 20
+epochs_sym20: 201
+epochs_sym50: 201
+epochs_sym80: 201
+epochs_sym90: 201
+seed: 2023
+device: cuda:0
+ipc_fit_device: cpu

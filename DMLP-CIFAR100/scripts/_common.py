@@ -17,9 +17,11 @@ PROJECT = Path(__file__).resolve().parents[1]
 def configured_parser(description, filename):
     import yaml
 
-    parser = argparse.ArgumentParser(description=description)
-    parser.add_argument("--config", type=Path, default=PROJECT / "configs" / filename)
-    defaults, _ = parser.parse_known_args()
+    # Resolve the config first without consuming --help before adding YAML arguments.
+    config_parser = argparse.ArgumentParser(add_help=False)
+    config_parser.add_argument("--config", type=Path, default=PROJECT / "configs" / filename)
+    defaults, _ = config_parser.parse_known_args()
+    parser = argparse.ArgumentParser(description=description, parents=[config_parser])
     original = yaml.safe_load((PROJECT / "configs" / filename).read_text(encoding="utf-8"))
     override = yaml.safe_load(defaults.config.read_text(encoding="utf-8"))
     if not isinstance(override, dict) or set(override) - set(original):

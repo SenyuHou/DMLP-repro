@@ -106,12 +106,12 @@ def feature_tensor(array, indices=None):
 
 
 class Branch:
-    def __init__(self, dim, noisy, device):
-        self.labels = F.one_hot(noisy, CLASSES).float().requires_grad_()
+    def __init__(self, dim, noisy, device, classes=CLASSES):
+        self.labels = F.one_hot(noisy, classes).float().requires_grad_()
         self.ipc_optimizer = torch.optim.Adam(
             [self.labels], 0.01, betas=(0.5, 0.999), weight_decay=3e-4
         )
-        self.linear = nn.Sequential(nn.Linear(dim, CLASSES), nn.Softmax(dim=1)).to(device)
+        self.linear = nn.Sequential(nn.Linear(dim, classes), nn.Softmax(dim=1)).to(device)
         self.eac_optimizer = torch.optim.Adam(
             self.linear.parameters(), 0.03, betas=(0.5, 0.999), weight_decay=3e-4
         )
@@ -190,13 +190,15 @@ def ipc_factor(features):
     return torch.inverse(xt @ features) @ xt
 
 
-def prepare_ipc_batches(train, batch_size, device, mode):
+def prepare_ipc_batches(train, batch_size, device, mode, batch_rows=None):
     # The factors only depend on frozen features and are reused across epochs.
     fit_device = torch.device("cpu") if mode == "cpu" else device
     fit_devices = set()
     batches = []
-    for start in range(0, len(train), batch_size):
-        rows = slice(start, start + batch_size)
+    if batch_rows is None:
+        batch_rows = (slice(start, start + batch_size)
+                      for start in range(0, len(train), batch_size))
+    for rows in batch_rows:
         host_features = train[rows]
         batch_features = host_features.to(device)
         features_for_fit = host_features if fit_device.type == "cpu" else batch_features
@@ -214,6 +216,87 @@ def prepare_ipc_batches(train, batch_size, device, mode):
         fit_devices.add(str(fit_device))
         batches.append((rows, batch_features, fit.to(device)))
     return batches, sorted(fit_devices)
+
+
+def train_recipe(branches, batches, val, meta_labels, meta_one_hot, prior, truth,
+                 epochs, eac_batch, eac_period, epoch_log=None):
+    """Run the shared two-branch IPC/EAC loop and export terminal exchange snapshots."""
+    classes = prior.numel()
+    exported = []
+    with tqdm(total=epochs * len(batches), desc="IPC/EAC", unit="batch",
+              dynamic_ncols=True, disable=None) as progress:
+        for epoch in range(epochs):
+            progress.set_postfix_str(f"epoch {epoch + 1}/{epochs}", refresh=False)
+            metrics = []
+            exchange = epoch != 0 and epoch % eac_period == 0 and epoch == epochs - 1
+            for rows, x, fit in batches:
+                before = [branch.labels[rows].detach().clone() for branch in branches]
+                ipc = [
+                    branch.ipc(x, rows, fit, val, meta_labels, meta_one_hot, prior)
+                    for branch in branches
+                ]
+                ipc_after = [branch.labels[rows].detach().clone() for branch in branches]
+                old_params = [branch.linear[0].weight.detach().clone() for branch in branches]
+                eac = [branch.eac(epoch, x, rows, eac_batch, prior) for branch in branches]
+                with torch.no_grad():
+                    predictions = [branch.linear(x) for branch in branches]
+                    if exchange:
+                        # Author terminal cross-branch exchange, the eta_E=1 case of Eq. 9.
+                        branches[0].labels[rows].copy_(predictions[1])
+                        branches[1].labels[rows].copy_(predictions[0])
+                        # Later IPC batches can still move these rows through dense Adam
+                        # momentum. Snapshot the exchanged distributions at this point.
+                        exported.append(
+                            (branches[0].labels[rows].cpu().double()
+                             + branches[1].labels[rows].cpu().double()) / 2
+                        )
+                    metrics.append({
+                        "ipc_loss": ipc,
+                        "eac_loss": eac,
+                        "ipc_mean_abs_delta": [(new - old).abs().mean().item()
+                                               for old, new in zip(before, ipc_after)],
+                        "ipc_accuracy_pct": [accuracy(scores, truth[rows]) for scores in ipc_after],
+                        "eac_weight_mean_abs_delta": [
+                            (branch.linear[0].weight - old).abs().mean().item()
+                            for branch, old in zip(branches, old_params)
+                        ],
+                        "eac_accuracy_pct": accuracy((predictions[0] + predictions[1]) / 2, truth[rows]),
+                        "exchange_mean_abs_delta": [
+                            (branch.labels[rows] - old).abs().mean().item()
+                            for branch, old in zip(branches, ipc_after)
+                        ] if exchange else [],
+                    })
+                progress.update()
+            # True labels above are used only for offline diagnostics.
+            with tqdm.external_write_mode(file=sys.stdout):
+                record = json.dumps({"epoch": epoch + 1, "exchange": exchange, "batches": metrics},
+                                    allow_nan=False)
+                print(record, flush=True)
+                if epoch_log is not None:
+                    epoch_log.write(record + "\n")
+                    epoch_log.flush()
+
+    with torch.no_grad():
+        soft = torch.cat(exported, dim=0)
+        row_sums = soft.sum(dim=1, keepdim=True)
+        raw_sum_error = (row_sums - 1).abs().max().item()
+        print(f"raw_soft_min={soft.min().item():.10g} raw_soft_max={soft.max().item():.10g} "
+              f"raw_max_row_sum_error={raw_sum_error:.10g}", flush=True)
+        if (soft.shape != (len(truth), classes) or not torch.isfinite(soft).all()
+                or soft.min() < 0 or raw_sum_error > 1e-6):
+            raise ValueError("EAC returned invalid probability rows before export")
+        # Remove CUDA softmax rounding at export; leave all training tensors intact.
+        soft = (soft / row_sums).float()
+        row_sum_error = (soft.sum(dim=1) - 1).abs().max().item()
+        if soft.max() > 1 or row_sum_error > 1e-6:
+            raise ValueError("Purified labels must be a row-normalized probability matrix")
+        if not all(
+            all(delta > 0 for delta in batch[key])
+            for batch in metrics
+            for key in ("ipc_mean_abs_delta", "eac_weight_mean_abs_delta", "exchange_mean_abs_delta")
+        ):
+            raise ValueError("Expected IPC, EAC classifier and terminal exchange changes")
+    return soft, metrics, row_sum_error, raw_sum_error
 
 
 def run(args):
@@ -286,76 +369,12 @@ def run(args):
     batches, fit_devices = prepare_ipc_batches(train, args.ipc_batch, device, args.ipc_fit_device)
     print(f"ipc_fit_devices={','.join(fit_devices)} training_device={device}", flush=True)
 
-    exported = []
-    with tqdm(total=args.epochs * len(batches), desc="IPC/EAC", unit="batch",
-              dynamic_ncols=True, disable=None) as progress:
-        for epoch in range(args.epochs):
-            progress.set_postfix_str(f"epoch {epoch + 1}/{args.epochs}", refresh=False)
-            metrics = []
-            exchange = epoch != 0 and epoch % args.eac_period == 0 and epoch == args.epochs - 1
-            for rows, x, fit in batches:
-                before = [branch.labels[rows].detach().clone() for branch in branches]
-                ipc = [
-                    branch.ipc(x, rows, fit, val, meta_labels, meta_one_hot, prior)
-                    for branch in branches
-                ]
-                ipc_after = [branch.labels[rows].detach().clone() for branch in branches]
-                old_params = [branch.linear[0].weight.detach().clone() for branch in branches]
-                eac = [branch.eac(epoch, x, rows, args.eac_batch, prior) for branch in branches]
-                with torch.no_grad():
-                    predictions = [branch.linear(x) for branch in branches]
-                    if exchange:
-                        # Author terminal cross-branch exchange, the eta_E=1 case of Eq. 9.
-                        branches[0].labels[rows].copy_(predictions[1])
-                        branches[1].labels[rows].copy_(predictions[0])
-                        # Later IPC batches can still move these rows through dense Adam
-                        # momentum. Snapshot the exchanged distributions at this point.
-                        exported.append(
-                            (branches[0].labels[rows].cpu().double()
-                             + branches[1].labels[rows].cpu().double()) / 2
-                        )
-                    metrics.append({
-                        "ipc_loss": ipc,
-                        "eac_loss": eac,
-                        "ipc_mean_abs_delta": [(new - old).abs().mean().item()
-                                               for old, new in zip(before, ipc_after)],
-                        "ipc_accuracy_pct": [accuracy(scores, truth[rows]) for scores in ipc_after],
-                        "eac_weight_mean_abs_delta": [
-                            (branch.linear[0].weight - old).abs().mean().item()
-                            for branch, old in zip(branches, old_params)
-                        ],
-                        "eac_accuracy_pct": accuracy((predictions[0] + predictions[1]) / 2, truth[rows]),
-                        "exchange_mean_abs_delta": [
-                            (branch.labels[rows] - old).abs().mean().item()
-                            for branch, old in zip(branches, ipc_after)
-                        ] if exchange else [],
-                    })
-                progress.update()
-            # True labels above are used only for offline diagnostics.
-            with tqdm.external_write_mode(file=sys.stdout):
-                print(json.dumps({"epoch": epoch + 1, "exchange": exchange, "batches": metrics},
-                                 allow_nan=False), flush=True)
+    soft, metrics, row_sum_error, raw_sum_error = train_recipe(
+        branches, batches, val, meta_labels, meta_one_hot, prior, truth,
+        args.epochs, args.eac_batch, args.eac_period,
+    )
 
     with torch.no_grad():
-        soft = torch.cat(exported, dim=0)
-        row_sums = soft.sum(dim=1, keepdim=True)
-        raw_sum_error = (row_sums - 1).abs().max().item()
-        print(f"raw_soft_min={soft.min().item():.10g} raw_soft_max={soft.max().item():.10g} "
-              f"raw_max_row_sum_error={raw_sum_error:.10g}", flush=True)
-        if (soft.shape != (len(train_ids), CLASSES) or not torch.isfinite(soft).all()
-                or soft.min() < 0 or raw_sum_error > 1e-6):
-            raise ValueError("EAC returned invalid probability rows before export")
-        # Remove CUDA softmax rounding at export; leave all training tensors intact.
-        soft = (soft / row_sums).float()
-        row_sum_error = (soft.sum(dim=1) - 1).abs().max().item()
-        if soft.max() > 1 or row_sum_error > 1e-6:
-            raise ValueError("Purified labels must be a row-normalized probability matrix")
-        if not all(
-            all(delta > 0 for delta in batch[key])
-            for batch in metrics
-            for key in ("ipc_mean_abs_delta", "eac_weight_mean_abs_delta", "exchange_mean_abs_delta")
-        ):
-            raise ValueError("Expected IPC, EAC classifier and terminal exchange changes")
         truth = truth.cpu()
         noisy = noisy.cpu()
         purified = soft.argmax(dim=1)

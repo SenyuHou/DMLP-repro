@@ -33,6 +33,19 @@ python -u scripts/run_cifar100_experiment.py --noise 20 50 80 90 --device cuda:0
 
 准备入口可用 --simclr-config 指定预训练 YAML。实验入口支持 --config 自定义校正 YAML 和 --epochs 覆盖轮数。两条命令默认使用 features/cifar100/，也可在两个入口传入同一个 --features 路径。换用不同特征时，实验入口可用 --noise-root 指定与新缓存对应的噪声目录。五个底层脚本仍可独立运行并通过 --help 查阅参数。
 
+## CIFAR-10 Recipe 迁移版
+
+从仓库根目录运行。入口读取已有特征、固定划分和四档 seed 0 噪声标签。每档默认读取 `DMLP-CIFAR100/noisy_labels/cifar100/symmetric_<百分比>_seed0/` 下的 `noisy_train_labels.npy` 和 `noise_metadata.json`。若缓存存放在其他目录，用 `--noise-root` 指定。缺文件会直接报错。
+
+~~~bash
+conda activate dmlp-repro
+python -u DMLP-CIFAR100/scripts/run_cifar10_recipe.py --noise 20 50 80 90 --device cuda:0
+~~~
+
+双分支 IPC/EAC、优化器、末轮跨分支交换及概率融合与 `run_purifier.py` 共用实现。20%、50%、80%、90% 四档默认各运行 201 轮。`--eac-period` 默认是 20，仅在最后一轮且从零计的轮次能被 20 整除时交换。EAC 每批 500 个样本。IPC 前七批各 6,000 个样本，最后两批各 3,500 个样本。这样覆盖全部 49,000 个训练样本，同时让每批都有至少 2,048 行可用于无正则最小二乘求逆。
+
+结果写入 `DMLP-CIFAR100/results/cifar100-cifar10-recipe/symmetric_<百分比>/<运行时间>/`，包含 `arguments.json`、`training_metrics.jsonl`、`purified_labels.npz`、`eac_weights.pt` 和 `metrics.json`。训练真值用于离线指标，测试集在两个最终分类器保存后才用于评价。
+
 ## SimCLR 每轮准确率与 checkpoint
 
 每轮用冻结的骨干做加权 kNN。参考集是固定抽取的 10,000 张非元验证训练图像，默认 k=20。在干净元验证集和完整测试集上分别记录 `knn_meta_accuracy_pct` 和 `knn_test_accuracy_pct`。类别标签只进入冻结特征的 kNN 评价，不进入对比损失和反向传播。若要在训练结束前保持测试集盲测，给准备命令加 `--no-test-monitor`。
