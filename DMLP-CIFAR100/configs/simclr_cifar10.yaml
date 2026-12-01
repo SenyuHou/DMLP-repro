@@ -1,0 +1,3 @@
+# Other settings inherit simclr_cifar100.yaml through the training entry point.
+dataset: cifar10
+backbone: resnet34

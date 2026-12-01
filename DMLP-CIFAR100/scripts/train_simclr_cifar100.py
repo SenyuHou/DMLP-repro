@@ -1,4 +1,4 @@
-"""Train or reuse a local CIFAR-100 SimCLR checkpoint."""
+"""Train or reuse a local CIFAR-10 or CIFAR-100 SimCLR checkpoint."""
 
 import json
 from pathlib import Path
@@ -6,11 +6,12 @@ from pathlib import Path
 import torch
 from torch import nn
 from torch.utils.data import DataLoader
-from torchvision.datasets import CIFAR100
 from tqdm import tqdm
 
-from _common import PROJECT, config_record, configured_parser, fixed_split, set_seed, write_json
-from _simclr import Views, contrastive_loss, encoder_for, load_checkpoint
+from _common import (
+    config_record, configured_parser, fixed_split, set_seed, simclr_official_checkpoint, write_json,
+)
+from _simclr import BACKBONES, DATASETS, Views, contrastive_loss, encoder_for, load_checkpoint
 from _simclr_monitor import KNNMonitor
 
 
@@ -31,7 +32,7 @@ def main():
     if args.monitor_test_limit is None:
         small_run = args.train_limit < 50000 or args.image_limit is not None or args.max_steps is not None
         args.monitor_test_limit = min(128, args.train_limit) if small_run else 10000
-    if (args.backbone not in ("resnet18", "resnet50")
+    if (args.dataset not in DATASETS or args.backbone not in BACKBONES
             or args.pretrain_scope not in ("all-train", "non-meta")
             or min(args.epochs, args.checkpoint_every, args.projection_dim) < 1
             or args.batch_size < 2 or args.workers < 0 or args.temperature <= 0
@@ -43,21 +44,22 @@ def main():
             or (args.max_steps is not None and args.max_steps < 1)
             or (args.image_limit is not None and args.image_limit < 2)):
         parser.error("Invalid SimCLR configuration")
-    candidate = args.pretrained_checkpoint or PROJECT / "checkpoints/simclr_cifar100/official.pt"
+    candidate = args.pretrained_checkpoint or simclr_official_checkpoint(args.dataset, args.backbone)
     if args.pretrained_checkpoint is not None or candidate.is_file():
-        checkpoint = load_checkpoint(candidate)
+        checkpoint = load_checkpoint(candidate, dataset=args.dataset)
         expected = config_record(args)
         fields = ("backbone", "pretrain_scope", "train_limit", "meta_size", "split_seed")
         if (checkpoint["steps"] < 1 or checkpoint["config"].get("image_limit") is not None
                 or checkpoint["config"].get("max_steps") is not None
                 or any(checkpoint["config"].get(field) != expected[field] for field in fields)):
-            raise ValueError("Local checkpoint does not match requested CIFAR-100 pretraining protocol")
+            raise ValueError(f"Local checkpoint does not match requested {args.dataset} pretraining protocol")
         print(f"Using protocol-matched local checkpoint: {candidate.resolve()}", flush=True)
         return
 
     set_seed(args.seed)
     device = torch.device(args.device)
-    dataset = CIFAR100(args.data_root, train=True, download=False)
+    dataset_type = DATASETS[args.dataset]
+    dataset = dataset_type(args.data_root, train=True, download=False)
     images = dataset.data[:args.train_limit]
     train, meta = fixed_split(len(images), args.meta_size, args.split_seed)
     indices = (range(len(images)) if args.pretrain_scope == "all-train" else train)
@@ -66,7 +68,7 @@ def main():
     if len(indices) < 2:
         parser.error("SimCLR requires at least two pretraining images")
     loader = DataLoader(
-        Views(images, indices), batch_size=args.batch_size, shuffle=True,
+        Views(images, indices, dataset=args.dataset), batch_size=args.batch_size, shuffle=True,
         num_workers=args.workers, pin_memory=device.type == "cuda",
         drop_last=len(indices) % args.batch_size == 1,
         persistent_workers=args.workers > 0,
@@ -83,7 +85,7 @@ def main():
     args.output.mkdir(parents=True, exist_ok=False)
     config = config_record(args)
     write_json(args.output / "arguments.json", config)
-    test = None if args.no_test_monitor else CIFAR100(args.data_root, train=False, download=False)
+    test = None if args.no_test_monitor else dataset_type(args.data_root, train=False, download=False)
     monitor = KNNMonitor(dataset, test, train, meta, args, device)
     steps = 0
     history = []
@@ -113,7 +115,7 @@ def main():
         done = epoch == args.epochs or (args.max_steps is not None and steps >= args.max_steps)
         if done or epoch % args.checkpoint_every == 0:
             checkpoint = {
-                "format_version": 1, "dataset": "cifar100", "config": config,
+                "format_version": 1, "dataset": args.dataset, "config": config,
                 "backbone": encoder.state_dict(), "projection_head": head.state_dict(),
                 "optimizer": optimizer.state_dict(), "scheduler": schedule.state_dict(),
                 "scaler": scaler.state_dict(), "epoch": epoch, "steps": steps,

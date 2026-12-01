@@ -8,8 +8,8 @@
 | --- | --- |
 | 权重来源 | DMLP 论文、仓库及发布目录中未找到可核实的 CIFAR-100 SimCLR checkpoint。SimCLR 官方公开 checkpoint 列表对应 ImageNet。脚本优先检查本地 `checkpoints/simclr_cifar100/official.pt` 或 `--pretrained-checkpoint` 指定的文件，校验数据集、骨干、图像范围及划分配置。适配外部权重时需使用本项目的可信 checkpoint 格式。 |
 | 自监督范围 | 论文未明确干净元验证图像是否参与自监督预训练。默认 `--pretrain-scope all-train` 使用 50,000 张训练图像的像素。设为 `non-meta` 时排除 1,000 张元验证图像。训练流程只用两份图像增强视图，测试集用于冻结特征监测、后续特征提取及离线评价。 |
-| SimCLR 参数 | ResNet-50、SGD momentum、cosine、batch 256、温度 0.5、1,000 轮是当前配置。1,000 轮参考 Google 的 CIFAR-10 示例，DMLP 未公布可核实的 CIFAR-100 预训练轮数。支持 ResNet-18 和 YAML/CLI 参数覆盖。 |
-| 特征与划分 | 从骨干的全局池化输出提取 50,000/10,000 张训练/测试图像的语义特征，对每行做 L2 归一化。ResNet-50 为 2,048 维，ResNet-18 为 512 维。按官方数据行序持久化特征。`split_seed=0` 从训练图像中固定随机选 1,000 张做元验证，训练集剩余 49,000 张。 |
+| SimCLR 参数 | ResNet-50、SGD momentum、cosine、batch 256、温度 0.5、1,000 轮是当前配置。1,000 轮参考 Google 的 CIFAR-10 示例，DMLP 未公布可核实的 CIFAR-100 预训练轮数。支持 ResNet-18、ResNet-34 和 YAML/CLI 参数覆盖。 |
+| 特征与划分 | 从骨干的全局池化输出提取 50,000/10,000 张训练/测试图像的语义特征，对每行做 L2 归一化。ResNet-50 为 2,048 维，ResNet-18 和 ResNet-34 为 512 维。按官方数据行序持久化特征。`split_seed=0` 从训练图像中固定随机选 1,000 张做元验证，训练集剩余 49,000 张。 |
 | IPC | 论文式 (4)–(7) 用标签 logit 的 softmax 建立 Ridge 闭式解，再用验证集平方 L2 误差和预测概率熵反传。这里用等价线性方程求解，采用补充材料的 Adam，学习率 0.01，\(\alpha=1\)。论文未明确 Ridge \(\lambda\) 和熵系数，分别设为 0.001 和 1。公开 CIFAR-10 脚本使用未正则化的显式求逆及不同损失项。 |
 | EAC | 一个线性分类器以 IPC 的 argmax 标签训练，使用交叉熵和预测熵，按论文式 (9) 对标签概率执行 EMA。默认 100 轮、IPC/EAC batch 7,000/500、EAC lr 0.005、\(\eta_E=1\)。默认每 20 个 IPC 批次对当前批做一次 EMA，共 35 次。周期数值 20 来自公开 CIFAR-10 脚本，周期单位采用论文的迭代语义。可用 `--eac-period-unit epoch` 改为每 20 轮更新全体训练行，共 5 次。 |
 
@@ -32,6 +32,25 @@ python -u scripts/run_cifar100_experiment.py --noise 20 50 80 90 --device cuda:0
 ~~~
 
 准备入口可用 --simclr-config 指定预训练 YAML。实验入口支持 --config 自定义校正 YAML 和 --epochs 覆盖轮数。两条命令默认使用 features/cifar100/，也可在两个入口传入同一个 --features 路径。换用不同特征时，实验入口可用 --noise-root 指定与新缓存对应的噪声目录。五个底层脚本仍可独立运行并通过 --help 查阅参数。
+
+## CIFAR-10 ResNet-34 SimCLR 特征
+
+从仓库根目录运行。DATASETS 与仓库并列时使用以下命令。本地当前嵌套目录需把 --data-root 改为 ../../DATASETS。
+
+~~~bash
+conda activate dmlp-repro
+python -u DMLP-CIFAR100/scripts/prepare_cifar100.py --dataset cifar10 --data-root ../DATASETS --device cuda:0 --no-test-monitor
+~~~
+
+该入口默认选择 configs/simclr_cifar10.yaml。预设继承 CIFAR-100 的训练参数，使用 1,000 轮、batch 256、SGD 学习率 0.3、momentum 0.9、weight decay 1e-4、余弦衰减、对比温度 0.5、128 维投影头和种子 0。CIFAR-10 的骨干默认是 ResNet-34，采用 3×3、stride 1 的 CIFAR stem。训练增强、kNN 监控和特征导出共用 CIFAR-10 的 RGB 均值 (0.4914, 0.4822, 0.4465) 和标准差 (0.2470, 0.2435, 0.2616)。--no-test-monitor 保留每轮元验证 kNN，测试集在特征导出时读取。
+
+checkpoint 默认保存在 checkpoints/simclr_cifar10/run0/。同一命令训练或复用 checkpoint，再将投影头前的 512 维 float32 特征保存到 features/cifar10-resnet34/。默认逐行做 L2 归一化。完整缓存包含 [50000, 512] 训练特征、[10000, 512] 测试特征、固定 49,000 / 1,000 训练和元验证索引，以及标签和 SHA-256 清单。已有可信的本项目 CIFAR-10 ResNet-34 checkpoint 时，可加 --checkpoint 指向该文件。需要未归一化特征时，加 --feature-normalization none 并用 --features 指向独立目录。
+
+CIFAR-100 仍默认使用 ResNet-50。需要在两个数据集上控制骨干一致时，可为 CIFAR-100 指定 --backbone resnet34，并用独立的 checkpoint 和特征目录。
+
+~~~bash
+python -u DMLP-CIFAR100/scripts/prepare_cifar100.py --dataset cifar100 --backbone resnet34 --data-root ../DATASETS --device cuda:0 --checkpoint-dir DMLP-CIFAR100/checkpoints/simclr_cifar100/resnet34 --features DMLP-CIFAR100/features/cifar100-resnet34 --no-test-monitor
+~~~
 
 ## CIFAR-10 Recipe 迁移版
 

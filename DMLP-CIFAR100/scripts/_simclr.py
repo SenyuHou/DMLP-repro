@@ -6,15 +6,21 @@ import torch.nn.functional as F
 from PIL import Image
 from torch import nn
 from torch.utils.data import Dataset
-from torchvision import models, transforms
+from torchvision import datasets, models, transforms
 
 
+DATASETS = {"cifar10": datasets.CIFAR10, "cifar100": datasets.CIFAR100}
+BACKBONES = {"resnet18": models.resnet18, "resnet34": models.resnet34, "resnet50": models.resnet50}
 PIXEL_MEAN = (0.5071, 0.4867, 0.4408)
 PIXEL_STD = (0.2675, 0.2565, 0.2761)
+PIXEL_STATS = {
+    "cifar10": ((0.4914, 0.4822, 0.4465), (0.2470, 0.2435, 0.2616)),
+    "cifar100": (PIXEL_MEAN, PIXEL_STD),
+}
 
 
 def encoder_for(name):
-    model = {"resnet18": models.resnet18, "resnet50": models.resnet50}[name]()
+    model = BACKBONES[name]()
     model.conv1 = nn.Conv2d(3, 64, 3, stride=1, padding=1, bias=False)
     model.maxpool = nn.Identity()
     dim = model.fc.in_features
@@ -23,7 +29,8 @@ def encoder_for(name):
 
 
 class Views(Dataset):
-    def __init__(self, images, indices):
+    def __init__(self, images, indices, *, dataset="cifar100"):
+        mean, std = PIXEL_STATS[dataset]
         self.images = images
         self.indices = indices
         self.augment = transforms.Compose([
@@ -32,7 +39,7 @@ class Views(Dataset):
             transforms.RandomApply([transforms.ColorJitter(0.4, 0.4, 0.4, 0.1)], p=0.8),
             transforms.RandomGrayscale(p=0.2),
             transforms.ToTensor(),
-            transforms.Normalize(PIXEL_MEAN, PIXEL_STD),
+            transforms.Normalize(mean, std),
         ])
 
     def __len__(self):
@@ -52,24 +59,28 @@ def contrastive_loss(projections, temperature):
     return F.cross_entropy(scores, positives)
 
 
-def load_checkpoint(path):
+def load_checkpoint(path, *, dataset="cifar100"):
     # This project uses local, trusted checkpoints from the training stage.
     checkpoint = torch.load(path, map_location="cpu")
-    if checkpoint["dataset"] != "cifar100" or checkpoint["format_version"] != 1:
-        raise ValueError("Expected a CIFAR-100 SimCLR checkpoint in project format")
+    if checkpoint["dataset"] != dataset or checkpoint["format_version"] != 1:
+        raise ValueError(f"Expected a {dataset} SimCLR checkpoint in project format, "
+                         f"got {checkpoint['dataset']}")
     return checkpoint
 
 
-def infer_features(encoder, images, batch_size, device):
-    mean = torch.tensor(PIXEL_MEAN, device=device).view(1, 3, 1, 1)
-    std = torch.tensor(PIXEL_STD, device=device).view(1, 3, 1, 1)
+def infer_features(encoder, images, batch_size, device, *, normalize=True, dataset="cifar100"):
+    pixel_mean, pixel_std = PIXEL_STATS[dataset]
+    mean = torch.tensor(pixel_mean, device=device).view(1, 3, 1, 1)
+    std = torch.tensor(pixel_std, device=device).view(1, 3, 1, 1)
     rows = []
     with torch.no_grad():
         for start in range(0, len(images), batch_size):
             batch = torch.from_numpy(images[start:start + batch_size]).permute(0, 3, 1, 2)
             pixels = batch.to(device, dtype=torch.float32).div_(255)
-            projected = encoder((pixels - mean) / std)
-            if not torch.isfinite(projected).all() or (projected.norm(dim=1) == 0).any():
+            features = encoder((pixels - mean) / std)
+            if not torch.isfinite(features).all() or (features.norm(dim=1) == 0).any():
                 raise ValueError("Backbone emitted a nonfinite or zero feature vector")
-            rows.append(F.normalize(projected, p=2, dim=1).cpu().numpy())
+            if normalize:
+                features = F.normalize(features, p=2, dim=1)
+            rows.append(features.cpu().numpy())
     return np.concatenate(rows)

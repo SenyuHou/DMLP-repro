@@ -1,4 +1,4 @@
-"""Evaluate a frozen CIFAR-100 encoder with a deterministic kNN reference set."""
+"""Evaluate a frozen CIFAR encoder with a deterministic kNN reference set."""
 
 import numpy as np
 import torch
@@ -25,6 +25,7 @@ class KNNMonitor:
             test.data[:args.monitor_test_limit], np.asarray(test.targets[:args.monitor_test_limit], dtype=np.int64)
         )
         self.classes = len(training.classes)
+        self.dataset = args.dataset
         self.device = device
         self.batch_size = args.batch_size
         self.k = min(args.monitor_k, len(reference_ids))
@@ -32,7 +33,7 @@ class KNNMonitor:
 
     def accuracy(self, encoder, reference, samples):
         images, labels = samples
-        features = infer_features(encoder, images, self.batch_size, self.device)
+        features = infer_features(encoder, images, self.batch_size, self.device, dataset=self.dataset)
         correct = 0
         for start in range(0, len(features), self.batch_size):
             queries = torch.from_numpy(features[start:start + self.batch_size]).to(self.device)
@@ -47,7 +48,8 @@ class KNNMonitor:
         was_training = encoder.training
         encoder.eval()
         try:
-            features = infer_features(encoder, self.reference_images, self.batch_size, self.device)
+            features = infer_features(encoder, self.reference_images, self.batch_size,
+                                      self.device, dataset=self.dataset)
             reference = torch.from_numpy(features).to(self.device)
             metrics = {"knn_meta_accuracy_pct": self.accuracy(encoder, reference, self.validation)}
             if self.test is not None:

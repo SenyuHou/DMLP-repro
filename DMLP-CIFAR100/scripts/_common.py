@@ -14,6 +14,14 @@ import numpy as np
 PROJECT = Path(__file__).resolve().parents[1]
 
 
+def simclr_official_checkpoint(dataset, backbone=None):
+    root = PROJECT / "checkpoints" / f"simclr_{dataset}"
+    preset_backbone = "resnet34" if dataset == "cifar10" else "resnet50"
+    if backbone is not None and backbone != preset_backbone:
+        root /= backbone
+    return root / "official.pt"
+
+
 def configured_parser(description, filename):
     import yaml
 
