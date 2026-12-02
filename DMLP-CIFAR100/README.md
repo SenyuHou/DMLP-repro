@@ -46,6 +46,20 @@ python -u DMLP-CIFAR100/scripts/prepare_cifar100.py --dataset cifar10 --data-roo
 
 checkpoint 默认保存在 checkpoints/simclr_cifar10/run0/。同一命令训练或复用 checkpoint，再将投影头前的 512 维 float32 特征保存到 features/cifar10-resnet34/。默认逐行做 L2 归一化。完整缓存包含 [50000, 512] 训练特征、[10000, 512] 测试特征、固定 49,000 / 1,000 训练和元验证索引，以及标签和 SHA-256 清单。已有可信的本项目 CIFAR-10 ResNet-34 checkpoint 时，可加 --checkpoint 指向该文件。需要未归一化特征时，加 --feature-normalization none 并用 --features 指向独立目录。
 
+### 使用 ResNet-50
+
+DMLP 论文表 8 在 CIFAR-10 上比较了多种特征，列出了 SimCLR ResNet-50 的结果。项目的 CIFAR-10 ResNet-50 使用相同的本项目预训练设置，输出投影头前的 2,048 维特征。 [DMLP 论文](https://arxiv.org/html/2302.06810#S4.SS3)
+
+~~~bash
+python -u DMLP-CIFAR100/scripts/prepare_cifar100.py --dataset cifar10 --backbone resnet50 --data-root ../DATASETS --device cuda:0 --no-test-monitor
+~~~
+
+训练入口也可以显式加载 configs/simclr_cifar10_resnet50.yaml。单行入口的 ResNet-50 checkpoint 默认保存在 checkpoints/simclr_cifar10/resnet50/run0/，特征保存在 features/cifar10-resnet50/。若已有本项目格式的 CIFAR-10 ResNet-50 checkpoint，可以直接从它导出到新的特征目录。
+
+~~~bash
+python -u DMLP-CIFAR100/scripts/extract_cifar100_features.py --dataset cifar10 --backbone resnet50 --checkpoint DMLP-CIFAR100/checkpoints/simclr_cifar10/resnet50/run0/final.pt --data-root ../DATASETS --output DMLP-CIFAR100/features/cifar10-resnet50-reexport --device cuda:0
+~~~
+
 CIFAR-100 仍默认使用 ResNet-50。需要在两个数据集上控制骨干一致时，可为 CIFAR-100 指定 --backbone resnet34，并用独立的 checkpoint 和特征目录。
 
 ~~~bash

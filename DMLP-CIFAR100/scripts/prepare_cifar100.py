@@ -39,6 +39,8 @@ def main():
     cache_name = f"cifar10-{expected_backbone or 'resnet34'}" if args.dataset == "cifar10" else "cifar100"
     args.features = args.features or PROJECT / "features" / cache_name
     checkpoint_root = PROJECT / "checkpoints" / f"simclr_{args.dataset}"
+    if args.dataset == "cifar10" and expected_backbone not in (None, "resnet34"):
+        checkpoint_root /= expected_backbone
     args.checkpoint_dir = args.checkpoint_dir or checkpoint_root / "run0"
     args.simclr_config = args.simclr_config or PROJECT / "configs" / f"simclr_{args.dataset}.yaml"
     backbone_options = ["--backbone", expected_backbone] if expected_backbone else []
